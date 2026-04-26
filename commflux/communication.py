@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 from anndata import AnnData
 from scipy import sparse
+from sklearn.preprocessing import StandardScaler
 
 
 class LRScorer:
@@ -115,3 +116,75 @@ class LRScorer:
 
         self.valid_lr_pairs_ = valid
         return lr_score.astype(np.float32, copy=False), valid
+
+
+class TFActivityEstimator:
+    """Estimate transcription-factor activity from target gene sets.
+
+    The minimal implementation computes per-cell mean expression of available
+    target genes for each TF, then z-scores each TF activity across cells.
+    """
+
+    def __init__(self, tf_targets: dict[str, list[str]]) -> None:
+        if not tf_targets:
+            raise ValueError("tf_targets must contain at least one TF target set.")
+        self.tf_targets = {str(tf): [str(g) for g in genes] for tf, genes in tf_targets.items()}
+        self.valid_targets_: dict[str, list[str]] = {}
+        self.tf_names_: list[str] = []
+
+    def fit_transform(self, adata: AnnData) -> tuple[np.ndarray, pd.DataFrame]:
+        """Return z-scored TF activities with shape ``(n_cells, n_valid_tfs)``."""
+
+        scores, names, valid_targets = _score_gene_sets(adata, self.tf_targets)
+        self.tf_names_ = names
+        self.valid_targets_ = valid_targets
+        meta = pd.DataFrame({"tf": names, "n_targets": [len(valid_targets[name]) for name in names]})
+        return scores, meta
+
+
+class TargetModuleScorer:
+    """Score named target modules by mean target expression z-score."""
+
+    def __init__(self, modules: dict[str, list[str]]) -> None:
+        if not modules:
+            raise ValueError("modules must contain at least one target module.")
+        self.modules = {str(name): [str(g) for g in genes] for name, genes in modules.items()}
+        self.valid_targets_: dict[str, list[str]] = {}
+        self.module_names_: list[str] = []
+
+    def fit_transform(self, adata: AnnData) -> tuple[np.ndarray, pd.DataFrame]:
+        """Return z-scored module scores with shape ``(n_cells, n_valid_modules)``."""
+
+        scores, names, valid_targets = _score_gene_sets(adata, self.modules)
+        self.module_names_ = names
+        self.valid_targets_ = valid_targets
+        meta = pd.DataFrame({"module": names, "n_targets": [len(valid_targets[name]) for name in names]})
+        return scores, meta
+
+
+def _score_gene_sets(
+    adata: AnnData,
+    gene_sets: dict[str, list[str]],
+) -> tuple[np.ndarray, list[str], dict[str, list[str]]]:
+    gene_to_idx = {str(gene): idx for idx, gene in enumerate(adata.var_names.astype(str))}
+    X = adata.X.tocsc() if sparse.issparse(adata.X) else np.asarray(adata.X, dtype=np.float32)
+    names: list[str] = []
+    columns: list[np.ndarray] = []
+    valid_targets: dict[str, list[str]] = {}
+    for name, genes in gene_sets.items():
+        valid = [gene for gene in genes if gene in gene_to_idx]
+        if not valid:
+            continue
+        idx = np.asarray([gene_to_idx[gene] for gene in valid], dtype=np.int64)
+        if sparse.issparse(X):
+            values = np.asarray(X[:, idx].mean(axis=1)).reshape(-1)
+        else:
+            values = X[:, idx].mean(axis=1)
+        names.append(name)
+        columns.append(values.astype(np.float32, copy=False))
+        valid_targets[name] = valid
+    if not columns:
+        raise ValueError("No target genes from the provided gene sets were found in adata.var_names.")
+    raw = np.column_stack(columns).astype(np.float32, copy=False)
+    scores = StandardScaler().fit_transform(raw).astype(np.float32, copy=False)
+    return scores, names, valid_targets

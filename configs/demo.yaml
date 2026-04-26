@@ -23,3 +23,22 @@ flow:
   lr: 0.001
   n_bins: 5
   pairs_per_epoch: 2048
+
+split:
+  strategy: random
+  sample_key:
+  train_frac: 0.7
+  val_frac: 0.15
+  test_frac: 0.15
+  seed: 0
+
+ablation:
+  seed: 13
+  n_steps: 15
+  max_eval_cells: 120
+  flow:
+    epochs: 1
+    batch_size: 128
+    lr: 0.001
+    n_bins: 5
+    pairs_per_epoch: 1024

@@ -7,10 +7,13 @@ from anndata import AnnData
 from scipy import sparse
 
 from commflux.communication import LRScorer
+from commflux.communication import TargetModuleScorer, TFActivityEstimator
 from commflux.flow import ConditionalVectorField
+from commflux.pipeline import CommFluxST
 from commflux.pseudotime import PseudotimeEstimator
 from commflux.spatial import SpatialGraph
-from commflux.state import TransitionDataset
+from commflux.split import split_adata
+from commflux.state import PCAStateEncoder, TransitionDataset
 
 
 def make_small_adata() -> AnnData:
@@ -78,3 +81,56 @@ def test_conditional_vector_field_output_shape() -> None:
     c = torch.randn(11, 5)
     out = model(h, t, c)
     assert out.shape == h.shape
+
+
+def test_split_adata_by_sample_keeps_samples_disjoint() -> None:
+    adata = make_small_adata()
+    adata.obs["sample_id"] = ["s1"] * 10 + ["s2"] * 10 + ["s3"] * 10
+    splits = split_adata(adata, strategy="sample", sample_key="sample_id", seed=2)
+    assert set(splits) == {"train", "val", "test"}
+    split_samples = []
+    for key in ["train", "val", "test"]:
+        split_samples.append(set(adata.obs.iloc[splits[key]]["sample_id"].astype(str)))
+    assert split_samples[0].isdisjoint(split_samples[1])
+    assert split_samples[0].isdisjoint(split_samples[2])
+    assert split_samples[1].isdisjoint(split_samples[2])
+
+
+def test_pca_inverse_transform_shape() -> None:
+    rng = np.random.default_rng(6)
+    X = rng.normal(size=(20, 10)).astype(np.float32)
+    encoder = PCAStateEncoder(n_components=4)
+    Z = encoder.fit_transform(X)
+    X_back = encoder.inverse_transform(Z)
+    assert Z.shape == (20, 4)
+    assert X_back.shape == X.shape
+
+
+def test_tf_and_module_scorers_shape() -> None:
+    adata = make_small_adata()
+    tf_score, tf_meta = TFActivityEstimator({"TF1": ["G1", "G2"], "TF2": ["missing"]}).fit_transform(adata)
+    module_score, module_meta = TargetModuleScorer({"M1": ["G3", "G4"]}).fit_transform(adata)
+    assert tf_score.shape == (adata.n_obs, 1)
+    assert tf_meta["tf"].tolist() == ["TF1"]
+    assert module_score.shape == (adata.n_obs, 1)
+    assert module_meta["module"].tolist() == ["M1"]
+
+
+def test_pipeline_counterfactual_and_save_load(tmp_path) -> None:
+    adata = make_small_adata()
+    lr_table = pd.DataFrame({"ligand": ["L1", "L2"], "receptor": ["R1", "R2"], "pair_name": ["L1_R1", "L2_R2"]})
+    model = CommFluxST(lr_table, n_state_components=5, spatial_k=3, hidden_dim=16, max_lr_features=2)
+    model.fit_frontend(adata)
+    splits = split_adata(adata, strategy="random", seed=3)
+    model.fit_flow(epochs=1, batch_size=8, pairs_per_epoch=32, train_indices=splits["train"], verbose=False)
+    future = model.predict_future(cells=np.arange(5), n_steps=3)
+    removed = model.counterfactual_remove_lr("L1_R1", cells=np.arange(5), n_steps=3)
+    shuffled = model.counterfactual_shuffle_lr(cells=np.arange(5), n_steps=3, seed=4)
+    assert future.shape == removed.shape == shuffled.shape == (5, model.H.shape[1])
+
+    path = tmp_path / "model.pt"
+    model.save(path)
+    loaded = CommFluxST.load(path)
+    assert loaded.H.shape == model.H.shape
+    loaded_future = loaded.predict_future(cells=np.arange(5), n_steps=3)
+    assert loaded_future.shape == future.shape

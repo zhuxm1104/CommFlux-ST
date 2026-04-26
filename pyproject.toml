@@ -31,3 +31,6 @@ include = ["commflux*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
+filterwarnings = [
+    "ignore:Could not find the number of physical cores.*:UserWarning",
+]

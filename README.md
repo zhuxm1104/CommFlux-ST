@@ -62,6 +62,17 @@ The ligand-receptor table is a CSV/DataFrame with columns:
 7. Train a conditional vector field with flow matching.
 8. Predict future states and LR-removal counterfactual states.
 
+## Added Prototype Utilities
+
+- Train/validation/test splitting by random cells or by `obs[sample_key]`.
+- Five ablations: full model, no LR, pseudotime only, random LR, random spatial graph.
+- Counterfactuals: remove LR, amplify LR, shuffle LR, and shuffled spatial coordinates.
+- Minimal TF activity and target module scores using mean target expression z-scores.
+- Extra evaluation metrics: Wasserstein distance, variance correlation, velocity-direction cosine similarity, and DEG recovery.
+- PCA state inverse transform and model `save`/`load`.
+
+The demo writes `ablation_comparison.csv` and prints the comparison table.
+
 ## Tests
 
 ```bash

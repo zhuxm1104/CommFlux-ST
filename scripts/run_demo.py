@@ -29,6 +29,8 @@ if str(PROJECT_ROOT) not in sys.path:
 from commflux.evaluation import mean_correlation, mmd_rbf, pseudotime_direction_score
 from commflux.io import load_h5ad, preprocess_adata
 from commflux.pipeline import CommFluxST
+from commflux.ablation import run_ablation_suite
+from commflux.split import split_adata
 
 
 def make_synthetic_adata(
@@ -83,6 +85,7 @@ def make_synthetic_adata(
     adata.obs_names = [f"cell_{idx}" for idx in range(n_cells)]
     adata.obsm["spatial"] = coords
     adata.obs["cell_type"] = cell_type
+    adata.obs["sample_id"] = np.where(coords[:, 1] > np.median(coords[:, 1]), "sample_a", "sample_b")
     adata.obs["time"] = pd.Categorical(cell_type, categories=["early", "intermediate", "late"], ordered=True)
     adata.obs["tau_true"] = tau_true
 
@@ -170,6 +173,17 @@ def main() -> None:
         )
 
     flow_config = config.get("flow", {})
+    split_config = config.get("split", {})
+    sample_key = split_config.get("sample_key")
+    splits = split_adata(
+        adata,
+        strategy=str(split_config.get("strategy", "random")),
+        sample_key=None if sample_key in {None, ""} else str(sample_key),
+        train_frac=float(split_config.get("train_frac", 0.7)),
+        val_frac=float(split_config.get("val_frac", 0.15)),
+        test_frac=float(split_config.get("test_frac", 0.15)),
+        seed=int(split_config.get("seed", 0)),
+    )
     model = CommFluxST(
         lr_table=lr_table,
         n_state_components=int(config.get("n_state_components", 20)),
@@ -179,6 +193,7 @@ def main() -> None:
         hidden_dim=int(config.get("hidden_dim", 128)),
     )
     model.fit_frontend(adata)
+    model.splits = splits
     model.fit_flow(
         epochs=int(args.epochs or flow_config.get("epochs", 3)),
         batch_size=int(flow_config.get("batch_size", 128)),
@@ -186,6 +201,7 @@ def main() -> None:
         n_bins=int(flow_config.get("n_bins", 5)),
         pairs_per_epoch=int(flow_config.get("pairs_per_epoch", 2048)),
         verbose=False,
+        train_indices=splits["train"],
     )
 
     n_predict = min(int(config.get("n_predict", 120)), adata.n_obs)
@@ -193,6 +209,8 @@ def main() -> None:
     future = model.predict_future(cells=cells, n_steps=int(config.get("n_steps", 25)))
     cf_pair = str(model.valid_lr_pairs.iloc[0]["pair_name"])
     future_cf = model.counterfactual_remove_lr(cf_pair, cells=cells, n_steps=int(config.get("n_steps", 25)))
+    future_amp = model.counterfactual_amplify_lr(cf_pair, factor=1.5, cells=cells, n_steps=int(config.get("n_steps", 25)))
+    future_shuffle = model.counterfactual_shuffle_lr(cells=cells, n_steps=int(config.get("n_steps", 25)), seed=11)
 
     assert model.H is not None and model.C is not None and model.lr_score is not None and model.tau is not None
     high_tau_mask = model.tau >= np.quantile(model.tau, 0.8)
@@ -207,7 +225,38 @@ def main() -> None:
     np.save(out_dir / "tau.npy", model.tau)
     np.save(out_dir / "future.npy", future)
     np.save(out_dir / "future_counterfactual.npy", future_cf)
+    np.save(out_dir / "future_amplify_lr.npy", future_amp)
+    np.save(out_dir / "future_shuffle_lr.npy", future_shuffle)
     model.valid_lr_pairs.to_csv(out_dir / "valid_lr_pairs.csv", index=False)
+    model.save(out_dir / "commflux_model.pt")
+    loaded_model = CommFluxST.load(out_dir / "commflux_model.pt")
+
+    ablation_config = config.get("ablation", {})
+    ablation_flow = dict(ablation_config.get("flow", {}))
+    ablation = run_ablation_suite(
+        adata=adata,
+        lr_table=lr_table,
+        model_kwargs={
+            "n_state_components": int(config.get("n_state_components", 20)),
+            "spatial_k": int(config.get("spatial_k", 15)),
+            "pseudotime_neighbors": int(config.get("pseudotime_neighbors", 20)),
+            "max_lr_features": int(config.get("max_lr_features", 50)),
+            "hidden_dim": int(config.get("hidden_dim", 128)),
+        },
+        flow_kwargs={
+            "epochs": int(ablation_flow.get("epochs", 1)),
+            "batch_size": int(ablation_flow.get("batch_size", flow_config.get("batch_size", 128))),
+            "lr": float(ablation_flow.get("lr", flow_config.get("lr", 1e-3))),
+            "n_bins": int(ablation_flow.get("n_bins", flow_config.get("n_bins", 5))),
+            "pairs_per_epoch": int(ablation_flow.get("pairs_per_epoch", 1024)),
+            "verbose": False,
+        },
+        split_indices=splits,
+        n_steps=int(ablation_config.get("n_steps", config.get("n_steps", 25))),
+        max_eval_cells=int(ablation_config.get("max_eval_cells", n_predict)),
+        seed=int(ablation_config.get("seed", 13)),
+    )
+    ablation.table.to_csv(out_dir / "ablation_comparison.csv", index=False)
 
     coords = np.asarray(adata.obsm["spatial"])
     plt.figure(figsize=(6, 4.5))
@@ -236,9 +285,14 @@ def main() -> None:
     print(f"final training loss: {model.final_training_loss:.6f}")
     print(f"future state shape: {future.shape}")
     print(f"counterfactual future state shape: {future_cf.shape}")
+    print(f"amplified LR future state shape: {future_amp.shape}")
+    print(f"shuffled LR future state shape: {future_shuffle.shape}")
+    print(f"loaded model H shape: {loaded_model.H.shape}")
     print(f"demo MMD to high-pseudotime states: {mmd:.6f}")
     print(f"demo mean correlation to high-pseudotime states: {corr:.6f}")
     print(f"demo pseudotime direction score: {direction:.6f}")
+    print("ablation comparison:")
+    print(ablation.table.round(4).to_string(index=False))
     print(f"outputs saved to: {out_dir}")
 
 

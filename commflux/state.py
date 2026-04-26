@@ -45,12 +45,25 @@ class PCAStateEncoder:
         self.model_ = model
         return Z.astype(np.float32, copy=False)
 
+    def inverse_transform(self, Z: np.ndarray) -> np.ndarray:
+        """Map PCA states back to the original expression feature space."""
+
+        if self.model_ is None:
+            raise RuntimeError("PCAStateEncoder must be fitted before inverse_transform.")
+        Z = np.asarray(Z, dtype=np.float32)
+        if Z.ndim != 2:
+            raise ValueError("Z must have shape (n_cells, n_components).")
+        X = self.model_.inverse_transform(Z)
+        return X.astype(np.float32, copy=False)
+
 
 def build_condition_matrix(
     lr_score: np.ndarray,
     tau: np.ndarray,
     cell_type: np.ndarray | pd.Series | list[str] | None = None,
     max_lr_features: int = 200,
+    include_lr: bool = True,
+    include_cell_type: bool = True,
     return_info: bool = False,
 ) -> np.ndarray | tuple[np.ndarray, dict[str, Any]]:
     """Build standardized conditioning features for flow matching.
@@ -67,7 +80,7 @@ def build_condition_matrix(
         raise ValueError("lr_score and tau must have the same number of cells.")
 
     n_cells, n_lr = lr_score.shape
-    n_keep = min(max(int(max_lr_features), 0), n_lr)
+    n_keep = min(max(int(max_lr_features), 0), n_lr) if include_lr else 0
     if n_keep > 0:
         variances = np.var(lr_score, axis=0)
         selected_lr = np.argsort(variances)[::-1][:n_keep]
@@ -85,7 +98,7 @@ def build_condition_matrix(
         "cell_type_categories": [],
     }
 
-    if cell_type is not None:
+    if cell_type is not None and include_cell_type:
         ct = pd.Series(np.asarray(cell_type).astype(str), name="cell_type")
         if len(ct) != n_cells:
             raise ValueError("cell_type length must match number of cells.")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Iterable
 
 import numpy as np
@@ -10,9 +11,11 @@ import torch
 from anndata import AnnData
 
 from commflux.communication import LRScorer
+from commflux.counterfactual import amplify_lr, remove_lr, shuffle_lr
 from commflux.flow import ConditionalVectorField, FlowMatchingTrainer, sample_future_state
 from commflux.pseudotime import PseudotimeEstimator
 from commflux.spatial import SpatialGraph
+from commflux.split import split_indices
 from commflux.state import PCAStateEncoder, TransitionDataset, build_condition_matrix
 
 
@@ -51,6 +54,8 @@ class CommFluxST:
         self.trainer: FlowMatchingTrainer | None = None
         self.training_history: list[float] = []
         self.final_training_loss: float | None = None
+        self.encoder: PCAStateEncoder | None = None
+        self.splits: dict[str, np.ndarray] = {}
 
     def fit_frontend(self, adata: AnnData) -> "CommFluxST":
         """Run state encoding, spatial LR scoring, pseudotime, and conditions."""
@@ -95,7 +100,34 @@ class CommFluxST:
         self.cell_type = cell_type
         self.condition_info = condition_info
         self.lr_condition_columns = self._build_lr_condition_columns(valid_lr_pairs, condition_info)
+        self.encoder = encoder
         return self
+
+    def make_splits(
+        self,
+        strategy: str = "random",
+        sample_key: str | None = None,
+        obs: pd.DataFrame | None = None,
+        train_frac: float = 0.7,
+        val_frac: float = 0.15,
+        test_frac: float = 0.15,
+        seed: int = 0,
+    ) -> dict[str, np.ndarray]:
+        """Create and store train/validation/test cell splits."""
+
+        self._require_frontend()
+        assert self.H is not None
+        self.splits = split_indices(
+            n_cells=self.H.shape[0],
+            obs=obs,
+            strategy=strategy,
+            sample_key=sample_key,
+            train_frac=train_frac,
+            val_frac=val_frac,
+            test_frac=test_frac,
+            seed=seed,
+        )
+        return self.splits
 
     def fit_flow(
         self,
@@ -105,17 +137,19 @@ class CommFluxST:
         n_bins: int = 5,
         pairs_per_epoch: int = 20000,
         verbose: bool = True,
+        train_indices: Iterable[int] | np.ndarray | None = None,
     ) -> "CommFluxST":
         """Train the conditional flow matching backend."""
 
         self._require_frontend()
         assert self.H is not None and self.C is not None and self.tau is not None
 
+        train_idx = self._split_or_indices(train_indices, split_name="train")
         dataset = TransitionDataset(
-            H=self.H,
-            C=self.C,
-            tau=self.tau,
-            cell_type=self.cell_type,
+            H=self.H[train_idx],
+            C=self.C[train_idx],
+            tau=self.tau[train_idx],
+            cell_type=None if self.cell_type is None else self.cell_type[train_idx],
             n_bins=n_bins,
             pairs_per_epoch=pairs_per_epoch,
             same_cell_type=True,
@@ -140,6 +174,13 @@ class CommFluxST:
         idx = self._normalize_cells(cells)
         return sample_future_state(self.model, self.H[idx], self.C[idx], n_steps=n_steps, device=self.device)
 
+    def inverse_transform_state(self, H: np.ndarray) -> np.ndarray:
+        """Map state coordinates back to expression space with the fitted encoder."""
+
+        if self.encoder is None:
+            raise RuntimeError("fit_frontend must be called before inverse_transform_state.")
+        return self.encoder.inverse_transform(H)
+
     def counterfactual_remove_lr(
         self,
         lr_pair_name: str,
@@ -148,24 +189,99 @@ class CommFluxST:
     ) -> np.ndarray:
         """Set one retained LR condition feature to zero and predict future state."""
 
-        self._require_model()
-        assert self.H is not None and self.C is not None and self.model is not None
-        if self.valid_lr_pairs is None:
-            raise RuntimeError("fit_frontend must be called before LR counterfactuals.")
+        return remove_lr(self, lr_pair_name=lr_pair_name, cells=cells, n_steps=n_steps)
 
-        pair_names = set(self.valid_lr_pairs["pair_name"].astype(str))
-        if lr_pair_name not in pair_names:
-            raise ValueError(f'LR pair "{lr_pair_name}" is not present in valid ligand-receptor pairs.')
-        if lr_pair_name not in self.lr_condition_columns:
-            raise ValueError(
-                f'LR pair "{lr_pair_name}" is valid but was not retained in the condition matrix. '
-                "Increase max_lr_features to include it."
-            )
+    def counterfactual_amplify_lr(
+        self,
+        lr_pair_name: str,
+        factor: float = 2.0,
+        cells: Iterable[int] | np.ndarray | None = None,
+        n_steps: int = 100,
+    ) -> np.ndarray:
+        """Amplify one retained LR condition feature and predict future state."""
 
-        idx = self._normalize_cells(cells)
-        C_cf = self.C[idx].copy()
-        C_cf[:, self.lr_condition_columns[lr_pair_name]] = 0.0
-        return sample_future_state(self.model, self.H[idx], C_cf, n_steps=n_steps, device=self.device)
+        return amplify_lr(self, lr_pair_name=lr_pair_name, factor=factor, cells=cells, n_steps=n_steps)
+
+    def counterfactual_shuffle_lr(
+        self,
+        cells: Iterable[int] | np.ndarray | None = None,
+        n_steps: int = 100,
+        seed: int | None = None,
+    ) -> np.ndarray:
+        """Shuffle retained LR condition features across selected cells."""
+
+        return shuffle_lr(self, cells=cells, n_steps=n_steps, seed=seed)
+
+    def save(self, path: str | Path) -> None:
+        """Save fitted frontend state and trained flow model to disk."""
+
+        payload = {
+            "init": {
+                "lr_table": self.lr_table,
+                "n_state_components": self.n_state_components,
+                "spatial_k": self.spatial_k,
+                "pseudotime_neighbors": self.pseudotime_neighbors,
+                "max_lr_features": self.max_lr_features,
+                "hidden_dim": self.hidden_dim,
+            },
+            "arrays": {
+                "H": self.H,
+                "C": self.C,
+                "tau": self.tau,
+                "lr_score": self.lr_score,
+                "edge_index": self.edge_index,
+                "edge_weight": self.edge_weight,
+                "cell_type": self.cell_type,
+            },
+            "valid_lr_pairs": self.valid_lr_pairs,
+            "condition_info": self.condition_info,
+            "lr_condition_columns": self.lr_condition_columns,
+            "training_history": self.training_history,
+            "final_training_loss": self.final_training_loss,
+            "encoder": self.encoder,
+            "splits": self.splits,
+            "model_state": None if self.model is None else self.model.state_dict(),
+            "model_dims": None
+            if self.model is None
+            else {
+                "state_dim": self.model.state_dim,
+                "cond_dim": self.model.cond_dim,
+                "hidden_dim": self.hidden_dim,
+            },
+        }
+        torch.save(payload, Path(path))
+
+    @classmethod
+    def load(cls, path: str | Path, device: str | torch.device | None = None) -> "CommFluxST":
+        """Load a model saved by :meth:`save`."""
+
+        payload = torch.load(Path(path), map_location=device or "cpu", weights_only=False)
+        init = payload["init"]
+        obj = cls(**init, device=device)
+        arrays = payload["arrays"]
+        obj.H = arrays["H"]
+        obj.C = arrays["C"]
+        obj.tau = arrays["tau"]
+        obj.lr_score = arrays["lr_score"]
+        obj.edge_index = arrays["edge_index"]
+        obj.edge_weight = arrays["edge_weight"]
+        obj.cell_type = arrays["cell_type"]
+        obj.valid_lr_pairs = payload["valid_lr_pairs"]
+        obj.condition_info = payload["condition_info"]
+        obj.lr_condition_columns = payload["lr_condition_columns"]
+        obj.training_history = payload["training_history"]
+        obj.final_training_loss = payload["final_training_loss"]
+        obj.encoder = payload["encoder"]
+        obj.splits = payload.get("splits", {})
+        model_dims = payload["model_dims"]
+        if model_dims is not None and payload["model_state"] is not None:
+            obj.model = ConditionalVectorField(
+                state_dim=model_dims["state_dim"],
+                cond_dim=model_dims["cond_dim"],
+                hidden_dim=model_dims["hidden_dim"],
+            ).to(obj.device)
+            obj.model.load_state_dict(payload["model_state"])
+        return obj
 
     def _build_lr_condition_columns(
         self,
@@ -189,6 +305,18 @@ class CommFluxST:
         if idx.ndim != 1:
             raise ValueError("cells must be a one-dimensional index array.")
         return idx
+
+    def _split_or_indices(
+        self,
+        indices: Iterable[int] | np.ndarray | None,
+        split_name: str,
+    ) -> np.ndarray:
+        if indices is not None:
+            return np.asarray(list(indices) if not isinstance(indices, np.ndarray) else indices, dtype=np.int64)
+        if split_name in self.splits and len(self.splits[split_name]) > 0:
+            return self.splits[split_name]
+        assert self.H is not None
+        return np.arange(self.H.shape[0], dtype=np.int64)
 
     def _require_frontend(self) -> None:
         if self.H is None or self.C is None or self.tau is None:
