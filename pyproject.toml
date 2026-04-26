@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "CommFlux-ST"
+version = "0.1.0"
+description = "Minimal spatial communication-conditioned flow matching prototype"
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "CommFlux-ST contributors" }]
+dependencies = [
+    "numpy",
+    "pandas",
+    "scipy",
+    "scikit-learn",
+    "scanpy",
+    "anndata",
+    "torch",
+    "tqdm",
+    "pyyaml",
+    "matplotlib",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["commflux*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

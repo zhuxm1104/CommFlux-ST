@@ -1,0 +1,25 @@
+synthetic:
+  n_cells: 800
+  n_genes: 300
+  n_lr_pairs: 5
+  seed: 7
+
+min_genes: 10
+min_cells: 3
+target_sum: 10000
+n_hvg: 200
+
+n_state_components: 20
+spatial_k: 15
+pseudotime_neighbors: 20
+max_lr_features: 50
+hidden_dim: 128
+n_predict: 120
+n_steps: 25
+
+flow:
+  epochs: 3
+  batch_size: 128
+  lr: 0.001
+  n_bins: 5
+  pairs_per_epoch: 2048
